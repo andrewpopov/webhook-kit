@@ -20,7 +20,7 @@ Zero runtime dependencies — Node `crypto` and the global `fetch` (Node ≥ 20)
 ## Install
 
 ```
-npm install github:andrewpopov/webhook-kit#v1.0.3
+npm install github:andrewpopov/webhook-kit#v1.0.4
 ```
 
 ## Sending
@@ -57,7 +57,7 @@ contract and logging are preserved — only the signing/transport core is shared
 ```ts
 import { verifyWebhookDelivery } from '@andrewpopov/webhook-kit';
 
-app.post('/hook', (req, res) => {
+app.post('/hook', async (req, res) => {
   const ok = await verifyWebhookDelivery({
     secret: MY_SECRET,
     rawBody: req.rawBody,                       // the exact bytes received
@@ -74,20 +74,42 @@ app.post('/hook', (req, res) => {
 
 ## API
 
-| Export | Purpose |
-|---|---|
-| `deliverWebhook(target, body, opts)` | Deliver one signed, fire-time guarded webhook; never sends if either control is absent. |
-| `deliverWebhooks(targets, body, opts)` | Deliver many with bounded concurrency; one `DeliveryResult` each. |
-| `deliverWebhookUnsafe(target, body, opts?)` | Explicit migration-only escape hatch for unsigned or unguarded delivery. |
-| `buildSignedHeaders(secret, body, opts)` | Signed headers + timestamp and unique delivery ID. |
-| `signWebhookDelivery(secret, timestamp, deliveryId, body)` | Current `sha256=<hex>` signature string. |
-| `verifyWebhookDelivery(params)` | Recommended receiver-side verify: signature, freshness, and atomic replay claim. |
-| `verifyWebhookSignature(params)` | Legacy signature/freshness verification only; no replay claim. |
-| `matchesEvent(subscribed, event)` | Event match honoring the `*` wildcard. |
-| `generateWebhookSecret()` | 256-bit hex signing secret. |
-| `resolveSecretRotation(input)` | Always-signed secret update (clear → rotate, never remove). |
+One entry point: `@andrewpopov/webhook-kit` (`dist/index.js`).
 
-`DeliverOptions`: required `assertSafeUrl`, `timeoutMs` (default 10000), `fetchImpl`, `now`, `contentType`, and `concurrency` (default 8). `WebhookTarget.secret` is required for a safe delivery; a missing secret returns a skipped result without sending.
+### Constants
+
+- `SIGNATURE_HEADER`: `'X-Webhook-Signature'`.
+- `TIMESTAMP_HEADER`: `'X-Webhook-Timestamp'`.
+- `DELIVERY_ID_HEADER`: `'X-Webhook-Delivery-Id'`.
+- `DEFAULT_TIMEOUT_MS`: `10_000`.
+- `DEFAULT_TOLERANCE_SEC`: `300`.
+
+### Sending
+
+- `deliverWebhook(target: WebhookTarget, body: string, options: DeliverOptions): Promise<DeliveryResult>`: one signed, guarded `POST` (`redirect: 'manual'`, abort after `timeoutMs`). Never throws. A missing `target.secret` returns `skipped: true` with error "Webhook signing secret is required"; a missing `assertSafeUrl` returns `skipped: true` with "Webhook URL guard is required"; a guard that throws or rejects returns `skipped: true` with that error. Nothing is sent in those cases. `ok` and `status` come from the response.
+- `deliverWebhooks(targets: readonly WebhookTarget[], body: string, options: DeliverOptions): Promise<DeliveryResult[]>`: `deliverWebhook` per target with at most `concurrency` in flight (default `8`); results keep target order. Rejects with `TypeError('concurrency must be a positive integer')` (the function is async, so it never throws synchronously) for an invalid `concurrency`.
+- `deliverWebhookUnsafe(target, body, options: UnsafeDeliverOptions = {}): Promise<DeliveryResult>`: migration-only; sends even with no secret (unsigned) or no `assertSafeUrl`.
+- `buildSignedHeaders(secret: string | null | undefined, body: string, options: BuildHeadersOptions = {}): { headers, timestamp, deliveryId }`: `Content-Type` (default `application/json`) plus, when `secret` is truthy, the three `X-Webhook-*` headers. `timestamp` is unix seconds; `deliveryId` defaults to `crypto.randomUUID()`.
+- `signWebhookDelivery(secret, timestamp, deliveryId, body): string`: `sha256=<hex>` over `${timestamp}.${deliveryId}.${body}`.
+- `signWebhookBody(secret, timestamp, body): string`: legacy `sha256=<hex>` over `${timestamp}.${body}`.
+- `matchesEvent(subscribedEvents: readonly string[], event: string): boolean`: exact match or a `'*'` entry.
+- `generateWebhookSecret(): string`: 256-bit hex secret.
+- `resolveSecretRotation(input: string | null | undefined): string | undefined`: `undefined` leaves the secret unchanged; a non-empty string is used as is; `null` or `''` returns a fresh secret.
+
+### Receiving
+
+- `verifyWebhookDelivery(params: VerifyParams & { deliveryIdHeader; replayStore: WebhookReplayStore }): Promise<boolean>`: recommended. Requires a delivery ID matching `^[A-Za-z0-9._-]{1,200}$`, a valid delivery-ID-bound signature and a fresh timestamp, then claims the ID. A replay, or a `claim` that throws, returns `false`. The claim is held through the end of the final fresh second.
+- `verifyWebhookSignature(params: VerifyParams): boolean`: signature (constant-time) and freshness only; no replay claim. Without `deliveryIdHeader` it checks the legacy two-part signature. Timestamp must be digits; future-dated beyond `toleranceSec` is rejected.
+
+### Types
+
+- `WebhookTarget`: `url`, `secret?: string | null`, `id?` (echoed in the result).
+- `DeliverOptions`: `assertSafeUrl: (url) => unknown` (required; only whether it throws matters), `timeoutMs?` (`10000`), `fetchImpl?` (global `fetch`), `now?` (unix ms), `contentType?`, `concurrency?` (`8`, used by `deliverWebhooks`).
+- `UnsafeDeliverOptions`: `DeliverOptions` with `assertSafeUrl` optional.
+- `DeliveryResult`: `url` (redacted), `id?`, `deliveryId?`, `ok`, `status?`, `skipped?`, `error?: Error`.
+- `BuildHeadersOptions`: `now?`, `contentType?`, `deliveryId?`.
+- `VerifyParams`: `secret`, `rawBody`, `signatureHeader`, `timestampHeader`, `deliveryIdHeader?`, `toleranceSec?` (`300`), `now?`.
+- `WebhookReplayStore`: `claim(deliveryId: string, expiresAt: Date): Promise<boolean> | boolean`; atomic, `false` when already claimed.
 
 ## Signature scheme
 
